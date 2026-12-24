@@ -335,6 +335,27 @@ def choose_work_root(requested_root: str | None, estimated_batch_bytes: int) -> 
     return os.path.join(tempfile.gettempdir(), "video_merge_work")
 
 
+AUDIO_TITLE_ALIASES = {
+    "粤语": "粵語",
+    "国语": "國語",
+    "英语": "英語",
+}
+
+
+def canonical_audio_title(title: str) -> str:
+    t = title.strip()
+    return AUDIO_TITLE_ALIASES.get(t, t)
+
+
+def lang_prefix(lang: str) -> str:
+    base = lang.strip().lower().split("-", 1)[0]
+    if base in ("chi", "zho"):
+        return "zh"
+    if base == "eng":
+        return "en"
+    return base[:2]
+
+
 def resolve_audio_slots(
     a_streams: list[dict],
     target_audio: list[dict],
@@ -347,14 +368,41 @@ def resolve_audio_slots(
     if map_audio_by == "title":
         by_title = {}
         for s in a_streams:
-            t = (s.get("tags", {}).get("title") or "").strip()
+            t = canonical_audio_title(s.get("tags", {}).get("title") or "")
             if t and t not in by_title:
                 by_title[t] = s
-        slots = [by_title.get(spec["name"]) for spec in target_audio]
-        # If every target matched by title, use that exact mapping
-        if all(x is not None for x in slots):
-            return slots
-        # If partial matches exist, keep matches and leave missing as None (to be filled)
+
+        used_indices = set()
+        slots: list[dict | None] = []
+        for spec in target_audio:
+            key = canonical_audio_title(spec["name"])
+            matched = by_title.get(key)
+            if matched is not None and matched["index"] not in used_indices:
+                slots.append(matched)
+                used_indices.add(matched["index"])
+            else:
+                slots.append(None)
+
+        # Fallback: match remaining None slots to unused streams sharing the same language prefix
+        # only when unambiguous (exact 1 unused stream matching the prefix).
+        if any(x is None for x in slots):
+            unused = [s for s in a_streams if s["index"] not in used_indices]
+            for i, spec in enumerate(target_audio):
+                if slots[i] is not None:
+                    continue
+                target_lp = lang_prefix(spec.get("lang") or "")
+                if not target_lp or target_lp == "un":
+                    continue
+                candidates = [
+                    s
+                    for s in unused
+                    if s["index"] not in used_indices
+                    and lang_prefix(s.get("tags", {}).get("language") or "") == target_lp
+                ]
+                if len(candidates) == 1:
+                    slots[i] = candidates[0]
+                    used_indices.add(candidates[0]["index"])
+
         if any(x is not None for x in slots):
             return slots
 
@@ -609,7 +657,7 @@ def verify_merged(
         res = subprocess.run(
             ["ffmpeg", "-v", "error", "-ss", f"{ss:.2f}", "-t", str(dur), "-i", mkv_path]
             + map_args
-            + ["-f", "null", "-"],
+            + ["-fps_mode", "vfr", "-f", "null", "-"],
             capture_output=True,
             text=True,
             check=True,
